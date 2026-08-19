@@ -17,7 +17,6 @@ class FootballAPIError(RuntimeError):
 
 
 def _api_key() -> str:
-    # Streamlit Cloud/local secrets first, environment variable second.
     key = ""
     try:
         key = st.secrets.get("FOOTBALL_DATA_API_KEY", "")
@@ -26,9 +25,7 @@ def _api_key() -> str:
 
     key = key or os.getenv("FOOTBALL_DATA_API_KEY", "")
     if not key:
-        raise FootballAPIError(
-            "FOOTBALL_DATA_API_KEY가 설정되지 않았습니다."
-        )
+        raise FootballAPIError("FOOTBALL_DATA_API_KEY가 설정되지 않았습니다.")
     return key
 
 
@@ -36,15 +33,14 @@ def _request(path: str, params: dict[str, Any] | None = None) -> dict:
     url = f"{BASE_URL}{path}"
     headers = {
         "X-Auth-Token": _api_key(),
-        "User-Agent": "manutd-streamlit-fan-dashboard/1.0",
+        "User-Agent": "manutd-korean-streamlit-dashboard/2.0",
     }
 
     try:
-        response = requests.get(url, headers=headers, params=params, timeout=15)
+        response = requests.get(url, headers=headers, params=params, timeout=20)
     except requests.RequestException as e:
         raise FootballAPIError(f"네트워크 오류: {e}") from e
 
-    # One gentle retry on rate limiting.
     if response.status_code == 429:
         retry_after = response.headers.get("Retry-After")
         try:
@@ -53,22 +49,18 @@ def _request(path: str, params: dict[str, Any] | None = None) -> dict:
             wait = 2
         time.sleep(wait)
         try:
-            response = requests.get(url, headers=headers, params=params, timeout=15)
+            response = requests.get(url, headers=headers, params=params, timeout=20)
         except requests.RequestException as e:
             raise FootballAPIError(f"재시도 중 네트워크 오류: {e}") from e
 
     if response.status_code == 401:
         raise FootballAPIError("API 키가 올바르지 않습니다(401).")
     if response.status_code == 403:
-        raise FootballAPIError(
-            "현재 API 요금제/권한으로 이 데이터를 조회할 수 없습니다(403)."
-        )
+        raise FootballAPIError("현재 API 요금제/권한으로 이 데이터를 조회할 수 없습니다(403).")
     if response.status_code == 429:
-        raise FootballAPIError(
-            "API 호출 제한에 도달했습니다(429). 잠시 후 다시 시도하세요."
-        )
+        raise FootballAPIError("API 호출 제한에 도달했습니다(429). 잠시 후 다시 시도하세요.")
     if not response.ok:
-        detail = response.text[:300]
+        detail = response.text[:350]
         raise FootballAPIError(
             f"football-data.org 응답 오류 {response.status_code}: {detail}"
         )
@@ -86,19 +78,16 @@ def get_competition() -> dict:
 
 @st.cache_data(ttl=6 * 60 * 60, show_spinner=False)
 def get_pl_teams() -> dict:
-    # Team identity changes extremely rarely, so keep this cache much longer.
     return _request(f"/competitions/{PL_CODE}/teams")
 
 
 def find_manchester_united(teams_payload: dict) -> dict:
     teams = teams_payload.get("teams", [])
 
-    # Prefer TLA where available.
     for team in teams:
         if team.get("tla") == "MUN":
             return team
 
-    # Fallback by canonical name.
     for team in teams:
         name = (team.get("name") or "").lower()
         short = (team.get("shortName") or "").lower()
@@ -110,6 +99,11 @@ def find_manchester_united(teams_payload: dict) -> dict:
     )
 
 
+@st.cache_data(ttl=6 * 60 * 60, show_spinner=False)
+def get_team(team_id: int) -> dict:
+    return _request(f"/teams/{team_id}")
+
+
 @st.cache_data(ttl=CACHE_TTL, show_spinner=False)
 def get_standings() -> dict:
     return _request(f"/competitions/{PL_CODE}/standings")
@@ -117,8 +111,6 @@ def get_standings() -> dict:
 
 @st.cache_data(ttl=CACHE_TTL, show_spinner=False)
 def get_team_matches(team_id: int, date_from: str, date_to: str) -> dict:
-    # The team matches endpoint can return the team's matches across competitions
-    # available to the authenticated account inside the season date window.
     return _request(
         f"/teams/{team_id}/matches",
         params={
@@ -127,6 +119,49 @@ def get_team_matches(team_id: int, date_from: str, date_to: str) -> dict:
             "limit": 500,
         },
     )
+
+
+@st.cache_data(ttl=30 * 60, show_spinner=False)
+def get_team_history(team_id: int, date_from: str, date_to: str) -> dict:
+    # API가 지원하는 한 번의 최대 범위(500경기)를 이용해 상대전적을 계산한다.
+    return _request(
+        f"/teams/{team_id}/matches",
+        params={
+            "dateFrom": date_from,
+            "dateTo": date_to,
+            "status": "FINISHED",
+            "limit": 500,
+        },
+    )
+
+
+@st.cache_data(ttl=CACHE_TTL, show_spinner=False)
+def get_scorers() -> dict:
+    # API 응답 구조상 goals/assists가 함께 제공된다.
+    return _request(
+        f"/competitions/{PL_CODE}/scorers",
+        params={"limit": 100},
+    )
+
+
+def _history_start(competition: dict) -> str:
+    seasons = competition.get("seasons") or []
+    dated = [s for s in seasons if s.get("startDate")]
+    dated.sort(key=lambda s: s["startDate"])
+
+    # 너무 오래 잡으면 500경기 제한에 걸리므로 최근 8개 시즌 정도를 우선 사용한다.
+    # 실제 반환 범위는 계정 권한/데이터 커버리지에 따라 달라질 수 있다.
+    if dated:
+        recent = dated[-8:]
+        return recent[0]["startDate"]
+
+    current = competition.get("currentSeason") or {}
+    start = current.get("startDate")
+    if start:
+        year = int(start[:4])
+        return f"{max(year - 7, 2000)}-07-01"
+
+    return "2018-07-01"
 
 
 def get_dashboard_data() -> dict:
@@ -141,14 +176,37 @@ def get_dashboard_data() -> dict:
         raise FootballAPIError("현재 프리미어리그 시즌 날짜를 확인할 수 없습니다.")
 
     standings = get_standings()
+    team_detail = get_team(team["id"])
     matches = get_team_matches(team["id"], date_from, date_to)
+
+    history = {"matches": [], "error": None}
+    try:
+        history = get_team_history(
+            team["id"],
+            _history_start(competition),
+            date_to,
+        )
+        history["error"] = None
+    except FootballAPIError as e:
+        history = {"matches": [], "error": str(e)}
+
+    scorers = {"scorers": [], "error": None}
+    try:
+        scorers = get_scorers()
+        scorers["error"] = None
+    except FootballAPIError as e:
+        scorers = {"scorers": [], "error": str(e)}
 
     return {
         "competition": competition,
         "team": team,
+        "team_detail": team_detail,
         "team_id": team["id"],
+        "pl_teams": teams_payload.get("teams", []),
         "standings": standings,
         "matches": matches,
+        "history": history,
+        "scorers": scorers,
     }
 
 
